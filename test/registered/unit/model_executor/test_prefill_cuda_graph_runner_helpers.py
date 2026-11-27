@@ -152,6 +152,31 @@ class TestPrefillCudaGraphRunnerHelpers(CustomTestCase):
             self.assertEqual(buckets, [8, 16, 32])
             self.assertEqual(PrefillCudaGraphRunner._pad_to_bucket(28, buckets), 32)
 
+    def test_qwen_hc_restore_preserves_full_rows_under_sp(self):
+        """SP-local model output must not truncate the full-row HC stream
+        returned to the draft during graph replay."""
+        runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
+        runner._qwen_bcg_hc_sidechannel = True
+        runner.max_num_tokens = 8
+        runner._qwen_bcg_hc_static = None
+        hidden = torch.ones((2, 4))
+        hc = torch.arange(96, dtype=torch.float32).reshape(8, 12)
+        expected_hc = hc.clone()
+        runner.layer_model = SimpleNamespace(last_hc_hidden_states=hc)
+
+        with patch("torch.cuda.is_current_stream_capturing", return_value=False):
+            captured = runner._pack_qwen_bcg_hc_output(hidden)
+        self.assertIs(captured, hidden)
+
+        hc.fill_(-1)
+        runner.layer_model.last_hc_hidden_states = None
+        restored = runner._restore_qwen_bcg_hc_output(captured, static_num_tokens=8)
+        self.assertIs(restored, hidden)
+        self.assertEqual(runner.layer_model.last_hc_hidden_states.shape, (8, 12))
+        torch.testing.assert_close(
+            runner.layer_model.last_hc_hidden_states, expected_hc
+        )
+
     def test_cp_pp_replay_clears_previous_larger_shard(self):
         # A graph reads its whole CP-local bucket, even when the next PP
         # message carries fewer rows or omits an auxiliary field.
